@@ -6882,6 +6882,49 @@ function pendingLookupScope({ syncKey = null, filters: requestedFilters = {} } =
   return { sql: `AND ${linkedToActiveDocument}`, args: filters.args };
 }
 
+const PENDING_LOOKUP_SQL = `(
+      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
+      OR EXISTS (
+        SELECT 1 FROM catalogue_lookups cl
+        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
+      )
+    )`;
+
+/**
+ * Ids of the pending lookups, most-cited first: the order of listPendingLookups().
+ * Ranking reads every pending citation (about 2.3M rows for a 250k backlog), so a
+ * run takes one long list and loads each page with loadPendingLookups().
+ */
+export async function listPendingLookupIds({ limit = 50_000, syncKey = null, filters = {} } = {}) {
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id
+    FROM citations c
+    WHERE ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+    ORDER BY (
+      SELECT COUNT(*) FROM document_citations priority_dc WHERE priority_dc.citation_id = c.id
+    ) DESC, c.id ASC
+    LIMIT ?
+  `, [...scope.args, limit]);
+  return rows.map((row) => row.id);
+}
+
+/** Loads the given citations in the given order, leaving out any no longer pending. */
+export async function loadPendingLookups(ids, { syncKey = null, filters = {} } = {}) {
+  if (!ids.length) return [];
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id, c.citation_text, c.author, c.title, c.year, c.source
+    FROM citations c
+    WHERE c.id IN (SELECT value FROM json_each(?))
+      AND ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+  `, [JSON.stringify(ids), ...scope.args]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+}
+
 export async function listPendingLookups(limitOrOptions = 100) {
   const options = pendingLookupOptions(limitOrOptions);
   const scope = pendingLookupScope(options);
@@ -6913,13 +6956,7 @@ export async function countPendingLookups(options = {}) {
   const row = await get(`
     SELECT COUNT(*) AS total
     FROM citations c
-    WHERE (
-      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
-      OR EXISTS (
-        SELECT 1 FROM catalogue_lookups cl
-        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
-      )
-    )
+    WHERE ${PENDING_LOOKUP_SQL}
     ${scope.sql}
   `, scope.args);
   return Number(row?.total || 0);
