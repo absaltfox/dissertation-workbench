@@ -873,10 +873,6 @@ async function ensureSchema(client) {
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_import_rules_processing_policy ON import_rules(extract_citations, run_concepts, id)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_document_processing_state_queue ON document_processing_state(processor, status, doc_id)');
   await client.execute('CREATE INDEX IF NOT EXISTS idx_enrichment_evidence_rule_phase ON enrichment_rollout_evidence(rule_id, phase, job_id)');
-  // One-row lookups for getJobActivity(), which the serving caches read before
-  // deciding whether anything needs rebuilding.
-  await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_admin_jobs_finished_at ON admin_jobs(finished_at)');
-  await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_sync_runs_finished_at ON sync_runs(finished_at)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username ON password_reset_tokens(username)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires_at ON password_reset_tokens(expires_at)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_document_citations_citation_id ON document_citations(citation_id)');
@@ -3809,26 +3805,31 @@ export async function getDocumentCacheStats(syncKey = null) {
 }
 
 // Corpus data (documents, terms, topics, citations, file metrics) is written by
-// admin jobs and sync runs, usually on a separate worker machine. `version`
-// changes whenever one of them reaches a terminal state, so anything computed
-// from corpus data stays correct while the version is unchanged and nothing is
-// running. It holds the last few finish times rather than only the latest, because
-// each machine stamps its own clock: a job can finish second with the earlier time.
-// Every part is a short index read. Web routes that write corpus data without a job
-// must clear the caches themselves.
+// admin jobs and sync runs, usually on a separate worker machine. `version` holds
+// how many of each have finished: starting one leaves it alone, finishing one always
+// raises it, and no machine's clock is involved. So anything computed from corpus
+// data stays correct while the version is unchanged and nothing is running. Web
+// routes that write corpus data without a job must clear the caches themselves.
+//
+// The count is the newest id less the unfinished rows among the 50 newest, read by
+// primary key. An index on finished_at would allow an exact count, but that column
+// sits behind each job's log, so building the index reads the whole table, and a cold
+// build in the boot schema pass can hit Turso's transaction limit and stop the server
+// from starting.
 let jobActivityInflight = null;
 export function getJobActivity() {
   jobActivityInflight ??= get(`
+    WITH recent_jobs AS MATERIALIZED (
+      SELECT id, finished_at FROM admin_jobs ORDER BY id DESC LIMIT 50
+    ), recent_syncs AS MATERIALIZED (
+      SELECT id, finished_at FROM sync_runs ORDER BY id DESC LIMIT 50
+    )
     SELECT
-      (SELECT group_concat(finished_at) FROM (
-        SELECT finished_at FROM admin_jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 5
-      )) AS jobs_finished,
-      (SELECT group_concat(finished_at) FROM (
-        SELECT finished_at FROM sync_runs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 5
-      )) AS syncs_finished,
-      EXISTS (SELECT 1 FROM admin_jobs WHERE finished_at IS NULL) AS running
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_jobs) AS jobs_finished,
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_syncs) AS syncs_finished,
+      EXISTS (SELECT 1 FROM recent_jobs WHERE finished_at IS NULL) AS running
   `).then((row) => ({
-    version: `${row?.jobs_finished ?? ''}|${row?.syncs_finished ?? ''}`,
+    version: `${row?.jobs_finished ?? 0}|${row?.syncs_finished ?? 0}`,
     running: Number(row?.running || 0) > 0,
   })).finally(() => { jobActivityInflight = null; });
   return jobActivityInflight;
