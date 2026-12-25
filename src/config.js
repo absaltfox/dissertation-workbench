@@ -46,7 +46,7 @@ export const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 10 * 60 * 1000);
 export const DOCUMENTS_INDEX_MIGRATION_DELAY_MS = Number(process.env.DOCUMENTS_INDEX_MIGRATION_DELAY_MS ?? 60 * 1000);
 export const DOCUMENTS_INDEX_MIGRATION_RETRY_MS = Number(process.env.DOCUMENTS_INDEX_MIGRATION_RETRY_MS || 30 * 60 * 1000);
 // How often the landing cache is checked. A check reads a handful of rows; the
-// payloads (about 3.5M rows on prod) are rebuilt only when an admin job or sync
+// payloads (about 2.8M rows on a prod-sized corpus) are rebuilt only when an admin job or sync
 // has finished since they were built, or when they reach the maximum age.
 export const WORKBENCH_CACHE_REFRESH_MS = Number(process.env.WORKBENCH_CACHE_REFRESH_MS || 10 * 60 * 1000);
 // Upper bound on serving unchanged data. It covers what no job signals: embargoes
