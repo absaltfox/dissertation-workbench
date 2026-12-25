@@ -1,7 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { logger } from './logger.js';
-import { clearCatalogueLookupStatsCache, listPendingLookups, saveCatalogueLookup } from './db.js';
+import {
+  clearCatalogueLookupStatsCache, listPendingLookupIds, loadPendingLookups, saveCatalogueLookup,
+} from './db.js';
 import { buildPqfQuery } from './catalogueQuery.js';
 import {
   CATALOGUE_LOOKUP_BATCH_SIZE,
@@ -540,6 +542,8 @@ export async function lookupCitationBatch(citationTexts, {
 /**
  * Look up all citations that have no catalogue_lookups entry yet.
  * Processes in pages of `pageSize` to bound memory and provide progress logging.
+ * The pending list is ranked once and worked through page by page; it is only
+ * read again once it is used up, to pick up citations added during the run.
  * Returns summary stats { processed, found, notFound, skipped }.
  */
 export async function runPendingCatalogueLookups(options = {}) {
@@ -554,6 +558,7 @@ export async function runPendingCatalogueLookups(options = {}) {
 
 async function runPendingCatalogueLookupsPages({
   pageSize = 200,
+  queueSize = 50_000,
   scope = null,
   signal,
   lookupBatch = lookupCitationBatch,
@@ -583,15 +588,30 @@ async function runPendingCatalogueLookupsPages({
     failed: totalFailed,
   });
 
+  const pendingScope = { syncKey: scope?.syncKey || null, filters: scope?.filters || scope || {} };
+  const listed = new Set();
+  let queue = [];
+  let next = 0;
+  // A list shorter than one page is the whole backlog, so it is not read again.
+  let mayHaveMore = true;
+
   // Process in pages until no pending citations remain
   while (true) {
     throwIfAborted(signal);
-    const pending = await listPendingLookups({
-      limit: pageSize,
-      syncKey: scope?.syncKey || null,
-      filters: scope?.filters || scope || {},
-    });
-    if (!pending.length) break;
+    if (next >= queue.length) {
+      if (!mayHaveMore) break;
+      const ids = await listPendingLookupIds({ limit: queueSize, ...pendingScope });
+      mayHaveMore = ids.length >= pageSize;
+      // One attempt per citation per run, even if its result left it pending.
+      queue = ids.filter((id) => !listed.has(id));
+      next = 0;
+      if (!queue.length) break;
+      for (const id of queue) listed.add(id);
+    }
+    const pageIds = queue.slice(next, next + pageSize);
+    next += pageSize;
+    const pending = await loadPendingLookups(pageIds, pendingScope);
+    if (!pending.length) continue; // handled or removed since the list was read
     pageNumber += 1;
     await onProgress?.({
       phase: 'lookup',
@@ -677,8 +697,8 @@ async function runPendingCatalogueLookupsPages({
       detail: `Completed catalogue lookup batch ${pageNumber}`,
     });
 
-    // If we got fewer than a full page, we're done
-    if (pageFailed > 0 || pending.length < pageSize) break;
+    // A transient failure (server unreachable) ends the run; the rest stays pending.
+    if (pageFailed > 0) break;
   }
 
   if (totalProcessed > 0) {

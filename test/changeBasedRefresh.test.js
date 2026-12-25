@@ -94,19 +94,37 @@ test('the activity version changes when a job or a sync finishes, not when one s
   assert.notEqual((await db.getJobActivity()).version, finished.version);
 });
 
-test('a job finishing after another but stamped earlier (clock skew) still changes the version', async () => {
-  await finishJob('2031-02-01T00:00:10.000Z');
-  const { version } = await db.getJobActivity();
-  await finishJob('2031-02-01T00:00:09.000Z');
-  assert.notEqual((await db.getJobActivity()).version, version);
+test('a finished job is noticed whatever its machine\'s clock says', async () => {
+  const seen = new Set([(await db.getJobActivity()).version]);
+  for (const stamp of ['2031-02-01T00:00:10.000Z', '2031-02-01T00:00:09.000Z', '2031-02-01T00:00:09.000Z', '1999-01-01T00:00:00.000Z']) {
+    await finishJob(stamp);
+    seen.add((await db.getJobActivity()).version);
+  }
+  assert.equal(seen.size, 5);
 });
 
-test('the activity check never scans a table', async () => {
-  const [sql] = await captureSql(() => db.getJobActivity());
-  const plan = (await client.execute(`EXPLAIN QUERY PLAN ${sql}`)).rows.map((row) => row.detail);
-  const reads = plan.filter((detail) => /admin_jobs|sync_runs/.test(detail));
-  assert.equal(reads.length, 3, plan.join('\n'));
-  for (const detail of reads) assert.match(detail, /SEARCH .* USING COVERING INDEX idx_(admin_jobs|sync_runs)_finished_at/);
+test('starting jobs never changes the version, however long the job history is', async () => {
+  for (let i = 0; i < 60; i++) await finishJob(new Date(Date.UTC(2030, 0, 1, 0, i)).toISOString());
+  const { version } = await db.getJobActivity();
+  const started = [];
+  for (let i = 0; i < 10; i++) {
+    started.push(await db.createAdminJob({ type: 'theme_recompute', label: 'x', params: {} }));
+    assert.equal((await db.getJobActivity()).version, version);
+  }
+  // The oldest of several running jobs is still noticed when it finishes.
+  await db.finishAdminJob(started[0], { status: 'completed', finishedAt: '2031-03-01T00:00:00.000Z' });
+  const after = await db.getJobActivity();
+  assert.notEqual(after.version, version);
+  assert.equal(after.running, true);
+  for (const id of started.slice(1)) await db.finishAdminJob(id, { status: 'completed' });
+  assert.equal((await db.getJobActivity()).running, false);
+});
+
+test('the boot schema pass builds no index over the job history', async () => {
+  // finished_at sits behind each job's log, so building one reads the whole table;
+  // a cold build can exceed Turso's transaction limit and stop the server booting.
+  const names = (await client.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'admin_jobs' AND sql LIKE '%finished_at%'")).rows;
+  assert.deepEqual(names, []);
 });
 
 test('warmup rebuilds nothing while the data is unchanged, however often it runs', async () => {

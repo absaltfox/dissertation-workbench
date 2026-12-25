@@ -873,10 +873,6 @@ async function ensureSchema(client) {
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_import_rules_processing_policy ON import_rules(extract_citations, run_concepts, id)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_document_processing_state_queue ON document_processing_state(processor, status, doc_id)');
   await client.execute('CREATE INDEX IF NOT EXISTS idx_enrichment_evidence_rule_phase ON enrichment_rollout_evidence(rule_id, phase, job_id)');
-  // One-row lookups for getJobActivity(), which the serving caches read before
-  // deciding whether anything needs rebuilding.
-  await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_admin_jobs_finished_at ON admin_jobs(finished_at)');
-  await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_sync_runs_finished_at ON sync_runs(finished_at)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_username ON password_reset_tokens(username)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires_at ON password_reset_tokens(expires_at)');
   await tryExec(client, 'CREATE INDEX IF NOT EXISTS idx_document_citations_citation_id ON document_citations(citation_id)');
@@ -3809,26 +3805,31 @@ export async function getDocumentCacheStats(syncKey = null) {
 }
 
 // Corpus data (documents, terms, topics, citations, file metrics) is written by
-// admin jobs and sync runs, usually on a separate worker machine. `version`
-// changes whenever one of them reaches a terminal state, so anything computed
-// from corpus data stays correct while the version is unchanged and nothing is
-// running. It holds the last few finish times rather than only the latest, because
-// each machine stamps its own clock: a job can finish second with the earlier time.
-// Every part is a short index read. Web routes that write corpus data without a job
-// must clear the caches themselves.
+// admin jobs and sync runs, usually on a separate worker machine. `version` holds
+// how many of each have finished: starting one leaves it alone, finishing one always
+// raises it, and no machine's clock is involved. So anything computed from corpus
+// data stays correct while the version is unchanged and nothing is running. Web
+// routes that write corpus data without a job must clear the caches themselves.
+//
+// The count is the newest id less the unfinished rows among the 50 newest, read by
+// primary key. An index on finished_at would allow an exact count, but that column
+// sits behind each job's log, so building the index reads the whole table, and a cold
+// build in the boot schema pass can hit Turso's transaction limit and stop the server
+// from starting.
 let jobActivityInflight = null;
 export function getJobActivity() {
   jobActivityInflight ??= get(`
+    WITH recent_jobs AS MATERIALIZED (
+      SELECT id, finished_at FROM admin_jobs ORDER BY id DESC LIMIT 50
+    ), recent_syncs AS MATERIALIZED (
+      SELECT id, finished_at FROM sync_runs ORDER BY id DESC LIMIT 50
+    )
     SELECT
-      (SELECT group_concat(finished_at) FROM (
-        SELECT finished_at FROM admin_jobs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 5
-      )) AS jobs_finished,
-      (SELECT group_concat(finished_at) FROM (
-        SELECT finished_at FROM sync_runs WHERE finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 5
-      )) AS syncs_finished,
-      EXISTS (SELECT 1 FROM admin_jobs WHERE finished_at IS NULL) AS running
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_jobs) AS jobs_finished,
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_syncs) AS syncs_finished,
+      EXISTS (SELECT 1 FROM recent_jobs WHERE finished_at IS NULL) AS running
   `).then((row) => ({
-    version: `${row?.jobs_finished ?? ''}|${row?.syncs_finished ?? ''}`,
+    version: `${row?.jobs_finished ?? 0}|${row?.syncs_finished ?? 0}`,
     running: Number(row?.running || 0) > 0,
   })).finally(() => { jobActivityInflight = null; });
   return jobActivityInflight;
@@ -6882,6 +6883,49 @@ function pendingLookupScope({ syncKey = null, filters: requestedFilters = {} } =
   return { sql: `AND ${linkedToActiveDocument}`, args: filters.args };
 }
 
+const PENDING_LOOKUP_SQL = `(
+      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
+      OR EXISTS (
+        SELECT 1 FROM catalogue_lookups cl
+        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
+      )
+    )`;
+
+/**
+ * Ids of the pending lookups, most-cited first: the order of listPendingLookups().
+ * Ranking reads every pending citation (about 2.3M rows for a 250k backlog), so a
+ * run takes one long list and loads each page with loadPendingLookups().
+ */
+export async function listPendingLookupIds({ limit = 50_000, syncKey = null, filters = {} } = {}) {
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id
+    FROM citations c
+    WHERE ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+    ORDER BY (
+      SELECT COUNT(*) FROM document_citations priority_dc WHERE priority_dc.citation_id = c.id
+    ) DESC, c.id ASC
+    LIMIT ?
+  `, [...scope.args, limit]);
+  return rows.map((row) => row.id);
+}
+
+/** Loads the given citations in the given order, leaving out any no longer pending. */
+export async function loadPendingLookups(ids, { syncKey = null, filters = {} } = {}) {
+  if (!ids.length) return [];
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id, c.citation_text, c.author, c.title, c.year, c.source
+    FROM citations c
+    WHERE c.id IN (SELECT value FROM json_each(?))
+      AND ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+  `, [JSON.stringify(ids), ...scope.args]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+}
+
 export async function listPendingLookups(limitOrOptions = 100) {
   const options = pendingLookupOptions(limitOrOptions);
   const scope = pendingLookupScope(options);
@@ -6913,13 +6957,7 @@ export async function countPendingLookups(options = {}) {
   const row = await get(`
     SELECT COUNT(*) AS total
     FROM citations c
-    WHERE (
-      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
-      OR EXISTS (
-        SELECT 1 FROM catalogue_lookups cl
-        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
-      )
-    )
+    WHERE ${PENDING_LOOKUP_SQL}
     ${scope.sql}
   `, scope.args);
   return Number(row?.total || 0);
