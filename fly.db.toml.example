@@ -3,21 +3,22 @@
 # Copy this file to fly.db.toml (gitignored) and follow docs/fly-sqld-migration.md.
 # Intentionally defines NO [http_service] or [[services]] block so Fly assigns no
 # public IPv4/IPv6: only apps in the same Fly organization can reach this database
-# over Fly's private WireGuard 6PN network at:
+# over Fly's WireGuard-encrypted 6PN private network at:
 #   http://dissertation-workbench-db.internal:8080
 #
-# Set the Ed25519 public key as a Fly secret before deploying (never commit it):
+# Set the Ed25519 public key as a Fly secret BEFORE deploying (Dockerfile.db
+# fails closed and refuses to boot if SQLD_AUTH_JWT_KEY is missing):
 #   fly secrets set -c fly.db.toml SQLD_AUTH_JWT_KEY=<base64url-public-key>
 
 app = "dissertation-workbench-db"
 primary_region = "sjc"
 
 [build]
-  # Pin a specific release tag (or @sha256 digest) rather than floating :latest.
-  image = "ghcr.io/tursodatabase/libsql-server:v0.24.32"
+  dockerfile = "Dockerfile.db"
 
 [env]
-  SQLD_NODE = "primary"
+  # Single-node standalone mode disables the unauthenticated gRPC replication port (:5001).
+  SQLD_NODE = "standalone"
   SQLD_DB_PATH = "/var/lib/sqld/dissertation-workbench.sqld"
   # Bind IPv6 dual-stack so Fly's IPv6-only *.internal private network can connect.
   SQLD_HTTP_LISTEN_ADDR = "[::]:8080"

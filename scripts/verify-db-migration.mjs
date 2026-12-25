@@ -11,17 +11,28 @@
  *
  * Usage:
  *   SOURCE_DATABASE_URL=libsql://... SOURCE_AUTH_TOKEN=... \
- *   TARGET_DATABASE_URL=http://127.0.0.1:8080 TARGET_AUTH_TOKEN=... \
+ *   TARGET_DATABASE_URL=http://127.0.0.1:18080 TARGET_AUTH_TOKEN=... \
  *     node scripts/verify-db-migration.mjs
  */
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createClient } from '@libsql/client';
+import { isPrivateOrLoopbackHost } from './sqld-backup.mjs';
 
-function normalizeClientUrl(rawUrl) {
+export function normalizeClientUrl(rawUrl) {
   const trimmed = String(rawUrl || '').trim();
   if (!trimmed) throw new Error('Database URL is required.');
+  if (trimmed.startsWith('file:')) return trimmed;
+  const parsed = new URL(trimmed.startsWith('libsql://') ? `https://${trimmed.slice('libsql://'.length)}` : trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}". Expected file:, http://, https://, or libsql://.`);
+  }
+  if (parsed.protocol === 'http:' && !isPrivateOrLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Refusing plain http:// for public host "${parsed.hostname}". Use https:// or libsql:// (plain http:// is allowed only for loopback and *.internal).`
+    );
+  }
   return trimmed;
 }
 

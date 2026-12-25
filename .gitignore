@@ -17,9 +17,11 @@ fly.toml
 fly.grobid.toml
 fly.db.toml
 .sqld-keys/
-*.sqld-backup.sql
-*.sqld-backup.sql.gz
-*.sqld-backup.sql.gz.sha256
+backups/
+sqld-backup-*.sql
+sqld-backup-*.sql.gz
+sqld-backup-*.sql.gz.enc
+sqld-backup-*.sha256
 
 
 # Local tooling state

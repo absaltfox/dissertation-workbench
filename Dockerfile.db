@@ -1,0 +1,9 @@
+# Thin fail-closed wrapper around the official libsql-server image.
+# Pin to a specific release tag or immutable @sha256 digest rather than :latest.
+# To pin by digest: docker buildx imagetools inspect ghcr.io/tursodatabase/libsql-server:v0.24.32
+FROM ghcr.io/tursodatabase/libsql-server:v0.24.32
+
+COPY --chmod=0755 scripts/sqld-entrypoint.sh /usr/local/bin/sqld-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/sqld-entrypoint.sh"]
+CMD ["/bin/sqld"]

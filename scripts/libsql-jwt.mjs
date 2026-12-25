@@ -3,11 +3,13 @@
  * Generate Ed25519 JWT keys and signed bearer tokens for self-hosted libsql-server (sqld).
  *
  * Uses only Node's built-in node:crypto module (zero external dependencies).
+ * Tokens are read from environment variables (never CLI flags) so secrets do not
+ * leak into shell history or process lists.
  *
  * Usage:
- *   node scripts/libsql-jwt.mjs keygen [--days=365] [--no-expiry] [--access=rw|ro] [--private-key-out=.sqld-keys/jwt-private.pem]
- *   node scripts/libsql-jwt.mjs sign --private-key=.sqld-keys/jwt-private.pem [--days=365] [--no-expiry] [--access=rw|ro]
- *   node scripts/libsql-jwt.mjs verify --public-key=<base64url-or-pem> --token=<jwt>
+ *   node scripts/libsql-jwt.mjs keygen [--days=365] [--access=rw|ro] [--private-key-out=.sqld-keys/jwt-private.pem] [--force]
+ *   node scripts/libsql-jwt.mjs sign --private-key=.sqld-keys/jwt-private.pem [--days=365] [--access=rw|ro]
+ *   SQLD_AUTH_JWT_KEY=... TURSO_AUTH_TOKEN=... node scripts/libsql-jwt.mjs verify [--public-key-file=<path>]
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -15,6 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const VALID_ACCESS = new Set(['rw', 'ro']);
+const MAX_TOKEN_DAYS = 3650;
 // RFC 8410 SubjectPublicKeyInfo prefix for a raw 32-byte Ed25519 public key.
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
@@ -63,26 +66,27 @@ export function parseEd25519PublicKey(publicKeyInput) {
 }
 
 /**
- * Signs a libsql-server compatible EdDSA JWT.
+ * Signs a libsql-server compatible EdDSA JWT with a bounded expiration.
  *
  * Claims:
  * - a: "rw" (read-write) or "ro" (read-only)
  * - iat: issued-at UNIX timestamp (seconds)
- * - exp: optional expiration UNIX timestamp (omitted when days === null)
+ * - exp: expiration UNIX timestamp (seconds)
  */
 export function signLibsqlToken(privateKeyPem, { access = 'rw', days = 365, nowSeconds = null } = {}) {
   if (!VALID_ACCESS.has(access)) {
     throw new Error(`Invalid access level "${access}". Expected "rw" or "ro".`);
   }
-  const iat = nowSeconds == null ? Math.floor(Date.now() / 1000) : Math.floor(Number(nowSeconds));
-  const payload = { a: access, iat };
-  if (days !== null && days !== undefined) {
-    const parsedDays = Number(days);
-    if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
-      throw new Error(`Invalid --days value "${days}". Expected a positive number or --no-expiry.`);
-    }
-    payload.exp = iat + Math.round(parsedDays * 86400);
+  const parsedDays = Number(days);
+  if (!Number.isFinite(parsedDays) || parsedDays <= 0 || parsedDays > MAX_TOKEN_DAYS) {
+    throw new Error(`Invalid --days value "${days}". Expected a number between 1 and ${MAX_TOKEN_DAYS}.`);
   }
+  const iat = nowSeconds == null ? Math.floor(Date.now() / 1000) : Math.floor(Number(nowSeconds));
+  const payload = {
+    a: access,
+    iat,
+    exp: iat + Math.round(parsedDays * 86400),
+  };
 
   const header = { alg: 'EdDSA', typ: 'JWT' };
   const signingInput = `${base64UrlEncode(JSON.stringify(header))}.${base64UrlEncode(JSON.stringify(payload))}`;
@@ -133,6 +137,20 @@ export function verifyLibsqlToken(publicKeyInput, token, { nowSeconds = null } =
   return { valid: true, header, payload };
 }
 
+/**
+ * Writes a private key PEM with 0700 parent directory permissions and 0600 file permissions.
+ * Refuses to overwrite an existing key unless force is true.
+ */
+export function writePrivateKeyFile(outPath, privateKeyPem, { force = false } = {}) {
+  const resolved = path.resolve(outPath);
+  const dir = path.dirname(resolved);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  fs.writeFileSync(resolved, privateKeyPem, { mode: 0o600, flag: force ? 'w' : 'wx' });
+  fs.chmodSync(resolved, 0o600);
+  return resolved;
+}
+
 function parseCliArgs(argv) {
   const [command = 'help', ...rest] = argv;
   const flags = {};
@@ -150,9 +168,9 @@ function parseCliArgs(argv) {
 
 function printUsage() {
   console.log(`Usage:
-  node scripts/libsql-jwt.mjs keygen [--days=365] [--no-expiry] [--access=rw|ro] [--private-key-out=.sqld-keys/jwt-private.pem]
-  node scripts/libsql-jwt.mjs sign --private-key=<path> [--days=365] [--no-expiry] [--access=rw|ro]
-  node scripts/libsql-jwt.mjs verify --public-key=<base64url-or-pem-or-file> --token=<jwt>`);
+  node scripts/libsql-jwt.mjs keygen [--days=365] [--access=rw|ro] [--private-key-out=.sqld-keys/jwt-private.pem] [--force]
+  node scripts/libsql-jwt.mjs sign --private-key=<path> [--days=365] [--access=rw|ro]
+  SQLD_AUTH_JWT_KEY=<base64url> TURSO_AUTH_TOKEN=<jwt> node scripts/libsql-jwt.mjs verify [--public-key-file=<path>]`);
 }
 
 function runCli(argv = process.argv.slice(2)) {
@@ -162,16 +180,22 @@ function runCli(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (flags.token !== undefined) {
+    throw new Error('Do not pass bearer tokens via --token (leaks to shell history and ps). Set TURSO_AUTH_TOKEN in the environment instead.');
+  }
+  if (flags['no-expiry']) {
+    throw new Error('--no-expiry is disabled for safety. Pass a bounded --days value (1–3650) and rotate with the sign subcommand.');
+  }
+
   const access = String(flags.access || 'rw');
-  const days = flags['no-expiry'] ? null : Number(flags.days ?? 365);
+  const days = Number(flags.days ?? 365);
 
   if (command === 'keygen') {
     const { publicKeyBase64Url, privateKeyPem } = generateEd25519Keypair();
     const token = signLibsqlToken(privateKeyPem, { access, days });
     const outPath = typeof flags['private-key-out'] === 'string' ? flags['private-key-out'].trim() : '';
     if (outPath) {
-      fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-      fs.writeFileSync(outPath, privateKeyPem, { mode: 0o600 });
+      writePrivateKeyFile(outPath, privateKeyPem, { force: Boolean(flags.force) });
       console.error(`Saved Ed25519 private key (0600) to ${outPath}`);
     } else {
       console.error('Note: pass --private-key-out=.sqld-keys/jwt-private.pem to retain the private key for future token rotation.');
@@ -193,13 +217,16 @@ function runCli(argv = process.argv.slice(2)) {
   }
 
   if (command === 'verify') {
-    let pubKey = typeof flags['public-key'] === 'string' ? flags['public-key'].trim() : '';
-    const token = typeof flags.token === 'string' ? flags.token.trim() : '';
-    if (!pubKey || !token) {
-      throw new Error('verify requires --public-key=<base64url-or-pem-or-file> and --token=<jwt>');
+    let pubKey = typeof flags['public-key-file'] === 'string'
+      ? fs.readFileSync(flags['public-key-file'].trim(), 'utf8').trim()
+      : String(process.env.SQLD_AUTH_JWT_KEY || '').trim();
+    if (!pubKey && typeof flags['public-key'] === 'string') {
+      const candidate = flags['public-key'].trim();
+      pubKey = fs.existsSync(candidate) ? fs.readFileSync(candidate, 'utf8').trim() : candidate;
     }
-    if (fs.existsSync(pubKey)) {
-      pubKey = fs.readFileSync(pubKey, 'utf8').trim();
+    const token = String(process.env.TURSO_AUTH_TOKEN || process.env.LIBSQL_AUTH_TOKEN || '').trim();
+    if (!pubKey || !token) {
+      throw new Error('verify requires SQLD_AUTH_JWT_KEY (or --public-key-file=<path>) and TURSO_AUTH_TOKEN in the environment.');
     }
     const result = verifyLibsqlToken(pubKey, token);
     if (!result.valid) {
