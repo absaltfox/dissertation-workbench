@@ -1344,7 +1344,7 @@ function renderJobs(data = {}) {
     const jobs = data.jobs || [];
     const hasRunning = jobs.some((job) => job.status === 'running');
     if (hasRunning && !jobsPollTimer) {
-      jobsPollTimer = setInterval(loadJobs, 5000);
+      jobsPollTimer = setInterval(() => { if (!document.hidden) loadJobs(); }, 5000);
     } else if (!hasRunning && jobsPollTimer) {
       clearInterval(jobsPollTimer);
       jobsPollTimer = null;

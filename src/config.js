@@ -45,7 +45,14 @@ export const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 10 * 60 * 1000);
 // job running, the table not warm).
 export const DOCUMENTS_INDEX_MIGRATION_DELAY_MS = Number(process.env.DOCUMENTS_INDEX_MIGRATION_DELAY_MS ?? 60 * 1000);
 export const DOCUMENTS_INDEX_MIGRATION_RETRY_MS = Number(process.env.DOCUMENTS_INDEX_MIGRATION_RETRY_MS || 30 * 60 * 1000);
+// How often the landing cache is checked. A check reads a handful of rows; the
+// payloads (about 2.8M rows on a prod-sized corpus) are rebuilt only when an admin job or sync
+// has finished since they were built, or when they reach the maximum age.
 export const WORKBENCH_CACHE_REFRESH_MS = Number(process.env.WORKBENCH_CACHE_REFRESH_MS || 10 * 60 * 1000);
+// Upper bound on serving unchanged data. It covers what no job signals: embargoes
+// lifting with the date, and maintenance scripts run by hand. Just over a day, so
+// the nightly concept rebuild normally renews the cache before this does.
+export const WORKBENCH_CACHE_MAX_AGE_MS = Number(process.env.WORKBENCH_CACHE_MAX_AGE_MS || 25 * 60 * 60 * 1000);
 export const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024; // 200 MB
 // Ceiling on text extracted from one PDF. A text-dense PDF decompresses roughly
 // 10:1, so without this a 200 MB download can force an arbitrarily large string

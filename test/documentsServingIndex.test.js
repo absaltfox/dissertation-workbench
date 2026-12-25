@@ -204,11 +204,10 @@ test('unselective term aggregates drive from documents (CROSS JOIN); short IN-li
   } finally { capture.restore(); }
   const statements = capture.seen.filter((sql) => /document_terms/.test(sql) && /FROM documents d/.test(sql));
   const crossJoined = statements.filter((sql) => /CROSS JOIN document_terms/.test(sql));
-  // Three frequency aggregates, the timeline's top concepts, and the methodology
-  // rankings of the two matrix builders. The matrix builder's windowed concept
-  // subquery is deliberately left alone: its plan already probes documents by
-  // doc_id through the covering index, and a CROSS JOIN only adds an automatic index.
-  assert.equal(crossJoined.length, 6, crossJoined.map((sql) => sql.replace(/\s+/g, ' ').slice(0, 120)).join('\n'));
+  // Three frequency aggregates, the timeline's top concepts, the methodology
+  // rankings of the two matrix builders, and the concept matrix itself, which
+  // windows only the filtered documents' terms.
+  assert.equal(crossJoined.length, 7, crossJoined.map((sql) => sql.replace(/\s+/g, ' ').slice(0, 120)).join('\n'));
   for (const sql of statements.filter((s) => /IN \(SELECT value FROM json_each\(\?\)\)/.test(s) && /term\.term IN|m\.term IN/.test(s))) {
     assert.doesNotMatch(sql, /CROSS JOIN/, 'a selective IN list must stay term-first');
   }
