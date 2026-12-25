@@ -155,8 +155,16 @@ app.get('/api/health', (_req, res) => {
 
 app.use('/api/auth', createAuthRouter({ getClientIp }));
 
-const clearMetricsCache = () => metricsCache.clear();
-const clearAfterBandWrite = () => clearCacheAfterLocalTopicsWrite(metricsCache);
+// Builds already running may have read the old data, so they are dropped too: their
+// results are then not cached.
+const clearMetricsCache = () => {
+  metricsInflight.clear();
+  metricsCache.clear();
+};
+const clearAfterBandWrite = () => {
+  metricsInflight.clear();
+  clearCacheAfterLocalTopicsWrite(metricsCache);
+};
 
 app.use('/api/admin', requireAdmin, createAdminUsersRouter());
 app.use('/api/admin', requireAdmin, createAdminImportRouter({ loadSyncModule, clearMetricsCache }));
@@ -244,24 +252,33 @@ export async function start() {
       loadSyncModule,
       params,
     });
+    if (!payload.rebuilt) return; // nothing changed since the last build
     logger.info('Workbench landing cache warmed', {
       trigger,
+      rebuilt: payload.rebuilt,
       documents: payload?.bootstrap?.summary?.documents || 0,
       firstPage: payload?.documentPage?.documents?.length || 0,
       analyticsDocuments: payload?.analytics?.documents?.length || 0,
       visualizationsDocuments: payload?.visualizations?.documents?.length || 0,
     });
   };
-  warmWorkbenchCache('startup').catch((e) => {
-    logger.warn('Workbench landing cache warmup failed', { trigger: 'startup', error: e.message });
+  // Readiness is a single count, so it is settled before the first warmup: the
+  // landing payloads are then built once per boot, from the projection. Only a
+  // boot that has to backfill builds them twice (json_each fallback first).
+  const warmAndLogFailure = (trigger) => warmWorkbenchCache(trigger).catch((e) => {
+    logger.warn('Workbench landing cache warmup failed', { trigger, error: e.message });
   });
-
   initDocumentTermsReadiness()
-    .then(() => (isDocumentTermsReady() ? null : runDocumentTermsBackfillOnce()))
-    .then(() => logger.info('document_terms projection ready'))
-    .then(() => warmWorkbenchCache('post-projection').catch((e) => {
-      logger.warn('Workbench landing cache warmup failed', { trigger: 'post-projection', error: e.message });
-    }))
+    .catch((e) => logger.warn('document_terms readiness check failed', { error: e.message }))
+    .then(async () => {
+      const startupWarmup = warmAndLogFailure('startup');
+      if (!isDocumentTermsReady()) {
+        await runDocumentTermsBackfillOnce();
+        await startupWarmup;
+        await warmAndLogFailure('post-projection');
+      }
+      logger.info('document_terms projection ready');
+    })
     .catch((e) => logger.warn('document_terms backfill failed; using json_each fallback', { error: e.message }));
 
   // The covering indexes on documents are built in the background, never in the
@@ -270,11 +287,7 @@ export async function start() {
     delayMs: DOCUMENTS_INDEX_MIGRATION_DELAY_MS, retryMs: DOCUMENTS_INDEX_MIGRATION_RETRY_MS,
   });
 
-  const workbenchCacheWarmupTimer = setInterval(() => {
-    warmWorkbenchCache('scheduled').catch((e) => {
-      logger.warn('Workbench landing cache warmup failed', { trigger: 'scheduled', error: e.message });
-    });
-  }, WORKBENCH_CACHE_REFRESH_MS);
+  const workbenchCacheWarmupTimer = setInterval(() => warmAndLogFailure('scheduled'), WORKBENCH_CACHE_REFRESH_MS);
   stopWorkbenchCacheWarmup = () => clearInterval(workbenchCacheWarmupTimer);
 
   // Singleton collisions write a durable reconciliation request. Polling from

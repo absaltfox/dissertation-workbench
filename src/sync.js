@@ -6,7 +6,7 @@ import { fetchPage, extractHits, resolveIndexName, OC_STABLE_SORT_FIELD } from '
 import {
   abortImportRuleEligibilityProjection, beginImportRuleEligibilityProjection,
   createSyncRun, documentExists, documentsExist, finalizeImportRuleEligibilityProjection,
-  getDocumentCacheStats, getLatestSyncRun,
+  getDocumentCacheStats, getPolledDocumentCacheStats, getLatestSyncRun,
   listDocumentsPendingEnrichment, loadEnrichmentAttempts, loadStoredFileMetric,
   loadStoredFileMetrics, markEnrichmentAttempts, reserveImportRuleRequestSlot,
   projectImportRuleEligibilityBatch, saveDocumentMetadata, saveDocumentMetadataBatch,
@@ -957,8 +957,10 @@ export async function runDocumentSync(options = {}) {
 
 export async function getDocumentSyncStatus(syncKey = null) {
   const latest = await getLatestSyncRun(syncKey);
-  const stats = await getDocumentCacheStats(syncKey);
   const running = syncKey ? runningSyncs.has(syncKey) : runningSyncs.size > 0;
+  // The unscoped form is polled by the admin Jobs page; a sync in this process has
+  // no admin job to signal its progress, so it is counted live.
+  const stats = syncKey || running ? await getDocumentCacheStats(syncKey) : await getPolledDocumentCacheStats();
   return {
     running,
     latest,

@@ -162,6 +162,7 @@ export function createAdminOperationsRouter({ loadSyncModule, clearMetricsCache 
     }
 
     const stats = await runPendingCatalogueLookups({ pageSize: limit });
+    clearMetricsCache(); // runs without a job, like the cache deletion below
     res.status(200).json({ ok: true, ...stats });
   }));
 
@@ -230,6 +231,8 @@ export function createAdminOperationsRouter({ loadSyncModule, clearMetricsCache 
     const docId = req.params.docId;
     await deleteCachedPdf(docId);
     await deleteFileMetric(docId);
+    // No job records this change, so the cached payloads would not notice it.
+    clearMetricsCache();
     res.status(200).json({ ok: true });
   }));
 
