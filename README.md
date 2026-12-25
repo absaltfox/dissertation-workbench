@@ -307,15 +307,19 @@ The repo includes a Docker/Fly setup with an Express web/API process and on-dema
 - `app`: Express web/API process.
 - temporary admin workers: created for import/PDF jobs, then stopped or auto-destroyed when complete.
 
-Use Turso for the shared production database. The Fly volume mounted at `/data` is owned by the web machine for PDF/full-text cache storage; temporary workers stream cached artifacts from the web process and upload new artifacts back before saving durable paths.
+Use Turso or a private self-hosted `libsql-server` (`sqld`) app on Fly.io for the shared production database. The Fly volume mounted at `/data` is owned by the web machine for PDF/full-text cache storage; temporary workers stream cached artifacts from the web process and upload new artifacts back before saving durable paths.
 
-1. Create a Turso database and token, then keep the database URL and auth token for Fly secrets.
+1. Set up the shared libSQL database and keep the URL and auth token for Fly secrets:
+   - **Self-hosted `sqld` on Fly (lowest flat cost, no per-row billing):** follow `docs/fly-sqld-migration.md` using `fly.db.toml.example` and `scripts/libsql-jwt.mjs`.
+   - **Turso Cloud:** create a Turso database and token.
 
 2. Copy the Fly config examples and edit app names/regions/volume names as needed:
 
 ```bash
 cp fly.toml.example fly.toml
 cp fly.grobid.toml.example fly.grobid.toml
+# Optional, if self-hosting sqld on Fly instead of Turso Cloud:
+cp fly.db.toml.example fly.db.toml
 ```
 
 3. Create the Fly app and volume for the Node app:

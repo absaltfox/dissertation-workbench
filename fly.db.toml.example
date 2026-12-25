@@ -1,0 +1,46 @@
+# Private self-hosted libSQL server (sqld) on Fly.io.
+#
+# Copy this file to fly.db.toml (gitignored) and follow docs/fly-sqld-migration.md.
+# Intentionally defines NO [http_service] or [[services]] block so Fly assigns no
+# public IPv4/IPv6: only apps in the same Fly organization can reach this database
+# over Fly's private WireGuard 6PN network at:
+#   http://dissertation-workbench-db.internal:8080
+#
+# Set the Ed25519 public key as a Fly secret before deploying (never commit it):
+#   fly secrets set -c fly.db.toml SQLD_AUTH_JWT_KEY=<base64url-public-key>
+
+app = "dissertation-workbench-db"
+primary_region = "sjc"
+
+[build]
+  # Pin a specific release tag (or @sha256 digest) rather than floating :latest.
+  image = "ghcr.io/tursodatabase/libsql-server:v0.24.32"
+
+[env]
+  SQLD_NODE = "primary"
+  SQLD_DB_PATH = "/var/lib/sqld/dissertation-workbench.sqld"
+  # Bind IPv6 dual-stack so Fly's IPv6-only *.internal private network can connect.
+  SQLD_HTTP_LISTEN_ADDR = "[::]:8080"
+  # Keep glibc per-thread malloc arenas bounded on a small 512 MB VM.
+  MALLOC_ARENA_MAX = "2"
+
+[[mounts]]
+  source = "dissertation_wb_db"
+  destination = "/var/lib/sqld"
+  initial_size = "10gb"
+  auto_extend_size_threshold = 80
+  auto_extend_size_increment = "5gb"
+  auto_extend_size_limit = "40gb"
+
+[checks]
+  [checks.sqld_tcp]
+    port = 8080
+    type = "tcp"
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+
+[[vm]]
+  memory = "512mb"
+  cpu_kind = "shared"
+  cpus = 1

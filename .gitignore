@@ -15,6 +15,11 @@ docs/dissertation-workbench-architecture.md
 .env.*.local
 fly.toml
 fly.grobid.toml
+fly.db.toml
+.sqld-keys/
+*.sqld-backup.sql
+*.sqld-backup.sql.gz
+*.sqld-backup.sql.gz.sha256
 
 
 # Local tooling state
