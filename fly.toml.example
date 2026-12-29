@@ -21,6 +21,12 @@ primary_region = "sjc"
   # DOCUMENTS_INDEX_MIGRATION_DELAY_MS = "60000"
   # DOCUMENTS_INDEX_MIGRATION_RETRY_MS = "1800000"
   # DOCUMENT_AFFILIATIONS_BACKFILL_CHUNK = "500"
+  # Page payloads are rebuilt when an admin job or sync has finished, or at the
+  # maximum age (see README). The defaults are shown; omit them unless you need to
+  # change them.
+  # CACHE_TTL_MS = "600000"
+  # WORKBENCH_CACHE_REFRESH_MS = "600000"
+  # WORKBENCH_CACHE_MAX_AGE_MS = "90000000"
   DOWNLOAD_FILES = "0"
   DISABLE_CONTENT_RETRIEVAL = "0"
   DOCUMENT_SYNC_ENABLED = "0"

@@ -5,7 +5,9 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { createClient } from '@libsql/client';
-import { SQLITE_PATH, PDF_CACHE_DIR, FULL_TEXT_CACHE_DIR, TURSO_AUTH_TOKEN, TURSO_DATABASE_URL } from './config.js';
+import {
+  SQLITE_PATH, PDF_CACHE_DIR, FULL_TEXT_CACHE_DIR, TURSO_AUTH_TOKEN, TURSO_DATABASE_URL, WORKBENCH_CACHE_MAX_AGE_MS,
+} from './config.js';
 import { logger } from './logger.js';
 import { dedupeSupervisorNames, normalizePersonName, stripMiddleInitials, supervisorNameKey } from './supervisors.js';
 import { encryptMfaSecret, decryptMfaSecret } from './secretCrypto.js';
@@ -2938,23 +2940,47 @@ async function computeMethodologyConceptMatrixSql(filters, qualifier, topM = 10,
   // write). The methodologies SUM/EXISTS subqueries are a separate,
   // non-dedup-sensitive conversion (mechanical json_each -> document_terms
   // per the Task 6 rule) and stay verbatim json_each in the legacy branch.
-  const topConcepts = isDocumentTermsReady()
-    ? await all(`
-        SELECT term.term AS concept,
-               SUM((SELECT COUNT(*) FROM document_terms WHERE doc_id = d.doc_id AND kind = 'methodology')) AS weighted_count
-        FROM documents d
-        JOIN (
-          SELECT doc_id, term, ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY rowid) AS ord
-          FROM document_terms WHERE kind = 'concept'
-        ) term ON term.doc_id = d.doc_id
-        ${filters.where}
-        ${qualifier} term.ord <= 10
-          AND EXISTS (SELECT 1 FROM document_terms WHERE doc_id = d.doc_id AND kind = 'methodology')
+  //
+  // With the projection ready, one query answers both the ranking and the cells:
+  // a concept's weighted score is the sum of its cells over every methodology.
+  // The filter is applied before the window, so a filtered view reads only its
+  // own documents' terms. It has its own step because the window's ordering would
+  // otherwise steer how documents is read, away from its covering index. The LEFT JOIN keeps a top concept that has no cell in
+  // the top methodologies.
+  const methList = topMethodologies.map((r) => r.methodology);
+  let conceptList;
+  let cellRows;
+  if (isDocumentTermsReady()) {
+    cellRows = await all(`
+      WITH scoped AS MATERIALIZED (
+        SELECT d.doc_id AS doc_id FROM documents d ${filters.where}
+      ), first10 AS MATERIALIZED (
+        SELECT doc_id, term FROM (
+          SELECT s.doc_id AS doc_id, term.term AS term,
+                 ROW_NUMBER() OVER (PARTITION BY s.doc_id ORDER BY term.rowid) AS ord
+          FROM scoped s
+          CROSS JOIN document_terms term ON term.doc_id = s.doc_id AND term.kind = 'concept'
+        ) WHERE ord <= 10
+      ), pairs AS MATERIALIZED (
+        SELECT f.term AS concept, m.term AS methodology, COUNT(*) AS count
+        FROM first10 f
+        CROSS JOIN document_terms m ON m.doc_id = f.doc_id AND m.kind = 'methodology'
+        GROUP BY f.term, m.term
+      ), ranked AS MATERIALIZED (
+        SELECT concept, SUM(count) AS weighted_count
+        FROM pairs
         GROUP BY concept
         ORDER BY weighted_count DESC, concept ASC
         LIMIT ?
-      `, [...filters.args, topC])
-    : await all(`
+      )
+      SELECT r.concept AS concept, p.methodology AS methodology, p.count AS count
+      FROM ranked r
+      LEFT JOIN pairs p ON p.concept = r.concept AND p.methodology IN (SELECT value FROM json_each(?))
+      ORDER BY r.weighted_count DESC, r.concept ASC
+    `, [...filters.args, topC, JSON.stringify(methList)]);
+    conceptList = [...new Set(cellRows.map((row) => row.concept))];
+  } else {
+    const topConcepts = await all(`
         SELECT term.value AS concept,
                SUM((SELECT COUNT(*) FROM json_each(d.metadata_json, '$.methodologies'))) AS weighted_count
         FROM documents d
@@ -2966,30 +2992,8 @@ async function computeMethodologyConceptMatrixSql(filters, qualifier, topM = 10,
         ORDER BY weighted_count DESC, concept ASC
         LIMIT ?
       `, [...filters.args, topC]);
-  if (!topConcepts.length) {
-    return { methodologies: topMethodologies.map((r) => r.methodology), concepts: [], conceptIds: [], matrix: [] };
-  }
-
-  const methList = topMethodologies.map((r) => r.methodology);
-  const conceptList = topConcepts.map((r) => r.concept);
-  const cellRows = isDocumentTermsReady()
-    ? await all(`
-        SELECT m.term AS methodology,
-               term.term AS concept,
-               COUNT(*) AS count
-        FROM documents d
-        JOIN document_terms m ON m.doc_id = d.doc_id AND m.kind = 'methodology'
-        JOIN (
-          SELECT doc_id, term, ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY rowid) AS ord
-          FROM document_terms WHERE kind = 'concept'
-        ) term ON term.doc_id = d.doc_id
-        ${filters.where}
-        ${qualifier} term.ord <= 10
-          AND m.term IN (SELECT value FROM json_each(?))
-          AND term.term IN (SELECT value FROM json_each(?))
-        GROUP BY methodology, concept
-      `, [...filters.args, JSON.stringify(methList), JSON.stringify(conceptList)])
-    : await all(`
+    conceptList = topConcepts.map((r) => r.concept);
+    cellRows = conceptList.length ? await all(`
         SELECT trim(CAST(m.value AS TEXT)) AS methodology,
                term.value AS concept,
                COUNT(*) AS count
@@ -3001,7 +3005,11 @@ async function computeMethodologyConceptMatrixSql(filters, qualifier, topM = 10,
           AND trim(CAST(m.value AS TEXT)) IN (SELECT value FROM json_each(?))
           AND term.value IN (SELECT value FROM json_each(?))
         GROUP BY methodology, concept
-      `, [...filters.args, JSON.stringify(methList), JSON.stringify(conceptList)]);
+      `, [...filters.args, JSON.stringify(methList), JSON.stringify(conceptList)]) : [];
+  }
+  if (!conceptList.length) {
+    return { methodologies: methList, concepts: [], conceptIds: [], matrix: [] };
+  }
 
   const methIndex = new Map(methList.map((name, i) => [name, i]));
   const conceptIndex = new Map(conceptList.map((name, i) => [name, i]));
@@ -3799,6 +3807,60 @@ export async function getDocumentCacheStats(syncKey = null) {
     lastSyncedAt: row?.last_synced_at || null,
     embargoedDeferred: Number(row?.embargoed_deferred || 0),
   };
+}
+
+// Corpus data (documents, terms, topics, citations, file metrics) is written by
+// admin jobs and sync runs, usually on a separate worker machine. `version` holds
+// how many of each have finished: starting one leaves it alone, finishing one always
+// raises it, and no machine's clock is involved. So anything computed from corpus
+// data stays correct while the version is unchanged and nothing is running. Web
+// routes that write corpus data without a job must clear the caches themselves.
+//
+// The count is the newest id less the unfinished rows among the 50 newest, read by
+// primary key. An index on finished_at would allow an exact count, but that column
+// sits behind each job's log, so building the index reads the whole table, and a cold
+// build in the boot schema pass can hit Turso's transaction limit and stop the server
+// from starting.
+let jobActivityInflight = null;
+export function getJobActivity() {
+  jobActivityInflight ??= get(`
+    WITH recent_jobs AS MATERIALIZED (
+      SELECT id, finished_at FROM admin_jobs ORDER BY id DESC LIMIT 50
+    ), recent_syncs AS MATERIALIZED (
+      SELECT id, finished_at FROM sync_runs ORDER BY id DESC LIMIT 50
+    )
+    SELECT
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_jobs) AS jobs_finished,
+      (SELECT MAX(id) - SUM(finished_at IS NULL) FROM recent_syncs) AS syncs_finished,
+      EXISTS (SELECT 1 FROM recent_jobs WHERE finished_at IS NULL) AS running
+  `).then((row) => ({
+    version: `${row?.jobs_finished ?? 0}|${row?.syncs_finished ?? 0}`,
+    running: Number(row?.running || 0) > 0,
+  })).finally(() => { jobActivityInflight = null; });
+  return jobActivityInflight;
+}
+
+// Memoizes a count that only jobs change: reused while no job is running and
+// none has finished since it was computed. While a job runs it is recomputed
+// once older than `runningTtlMs`.
+function createJobActivityMemo(compute, { runningTtlMs = 0 } = {}) {
+  let memo = null;
+  const read = async () => {
+    const { version, running } = await getJobActivity();
+    const now = Date.now();
+    if (memo) {
+      const age = now - memo.at;
+      if (age < runningTtlMs) return memo.promise;
+      if (!running && !memo.running && memo.version === version && age < WORKBENCH_CACHE_MAX_AGE_MS) return memo.promise;
+    }
+    // The memo holds the in-flight promise so concurrent polls share one query.
+    const entry = { at: now, version, running, promise: compute() };
+    memo = entry;
+    // A failed count must not be served from the memo.
+    entry.promise.catch(() => { if (memo === entry) memo = null; });
+    return entry.promise;
+  };
+  return { read, clear: () => { memo = null; } };
 }
 
 export async function createSyncRun(syncKey, source) {
@@ -6729,27 +6791,13 @@ export async function getCitationForSummon(citationId) {
 }
 
 // The unscoped pending count scans every citation (about 1.6M rows read on prod)
-// and the admin page polls getCatalogueLookupStats() every 5 s while a job runs,
-// so it is memoized. The five table counts stay live (about 39k rows). The
-// memo holds the in-flight promise so concurrent polls share one query.
-const CATALOGUE_PENDING_TTL_MS = 2 * 60 * 1000;
-let cataloguePendingMemo = null;
+// and the admin page polls getCatalogueLookupStats(), so it is memoized until a
+// job finishes, and for 2 minutes at a time while one runs. The five table
+// counts stay live.
+const cataloguePendingMemo = createJobActivityMemo(() => countPendingLookups(), { runningTtlMs: 2 * 60 * 1000 });
 
 export function clearCatalogueLookupStatsCache() {
-  cataloguePendingMemo = null;
-}
-
-function memoizedPendingLookupCount() {
-  const now = Date.now();
-  if (cataloguePendingMemo && now - cataloguePendingMemo.at < CATALOGUE_PENDING_TTL_MS) {
-    return cataloguePendingMemo.promise;
-  }
-  const promise = countPendingLookups();
-  const memo = { at: now, promise };
-  cataloguePendingMemo = memo;
-  // A failed count must not be served for the rest of the TTL.
-  promise.catch(() => { if (cataloguePendingMemo === memo) cataloguePendingMemo = null; });
-  return promise;
+  cataloguePendingMemo.clear();
 }
 
 export async function getCatalogueLookupStats() {
@@ -6766,7 +6814,7 @@ export async function getCatalogueLookupStats() {
     // dashboard number can never disagree with the pager/resolution-job's own count.
     // See #30 (M-09): the previous arithmetic here double-counted/under-counted once
     // citations and catalogue_lookups rows could be deleted independently of each other.
-    memoizedPendingLookupCount(),
+    cataloguePendingMemo.read(),
   ]);
   return {
     total: Number(row?.total || 0),
@@ -6778,7 +6826,13 @@ export async function getCatalogueLookupStats() {
   };
 }
 
-export async function getTopicBuildStatus() {
+// The admin Jobs page polls these two; each otherwise reads one row per document.
+const topicBuildStatusMemo = createJobActivityMemo(() => computeTopicBuildStatus());
+const corpusCacheStatsMemo = createJobActivityMemo(() => getDocumentCacheStats());
+export const getTopicBuildStatus = () => topicBuildStatusMemo.read();
+export const getPolledDocumentCacheStats = () => corpusCacheStatsMemo.read();
+
+async function computeTopicBuildStatus() {
   const topicRow = await get('SELECT COUNT(*) AS total, MAX(created_at) AS created_at FROM topics');
   const docRow = await get('SELECT COUNT(DISTINCT doc_id) AS total FROM document_topics');
   const coordRow = await get('SELECT COUNT(*) AS total FROM document_topic_coords');
@@ -6834,6 +6888,49 @@ function pendingLookupScope({ syncKey = null, filters: requestedFilters = {} } =
   return { sql: `AND ${linkedToActiveDocument}`, args: filters.args };
 }
 
+const PENDING_LOOKUP_SQL = `(
+      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
+      OR EXISTS (
+        SELECT 1 FROM catalogue_lookups cl
+        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
+      )
+    )`;
+
+/**
+ * Ids of the pending lookups, most-cited first: the order of listPendingLookups().
+ * Ranking reads every pending citation (about 2.3M rows for a 250k backlog), so a
+ * run takes one long list and loads each page with loadPendingLookups().
+ */
+export async function listPendingLookupIds({ limit = 50_000, syncKey = null, filters = {} } = {}) {
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id
+    FROM citations c
+    WHERE ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+    ORDER BY (
+      SELECT COUNT(*) FROM document_citations priority_dc WHERE priority_dc.citation_id = c.id
+    ) DESC, c.id ASC
+    LIMIT ?
+  `, [...scope.args, limit]);
+  return rows.map((row) => row.id);
+}
+
+/** Loads the given citations in the given order, leaving out any no longer pending. */
+export async function loadPendingLookups(ids, { syncKey = null, filters = {} } = {}) {
+  if (!ids.length) return [];
+  const scope = pendingLookupScope({ syncKey, filters });
+  const rows = await all(`
+    SELECT c.id, c.citation_text, c.author, c.title, c.year, c.source
+    FROM citations c
+    WHERE c.id IN (SELECT value FROM json_each(?))
+      AND ${PENDING_LOOKUP_SQL}
+    ${scope.sql}
+  `, [JSON.stringify(ids), ...scope.args]);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return ids.map((id) => byId.get(id)).filter(Boolean);
+}
+
 export async function listPendingLookups(limitOrOptions = 100) {
   const options = pendingLookupOptions(limitOrOptions);
   const scope = pendingLookupScope(options);
@@ -6865,13 +6962,7 @@ export async function countPendingLookups(options = {}) {
   const row = await get(`
     SELECT COUNT(*) AS total
     FROM citations c
-    WHERE (
-      NOT EXISTS (SELECT 1 FROM catalogue_lookups cl WHERE cl.citation_id = c.id)
-      OR EXISTS (
-        SELECT 1 FROM catalogue_lookups cl
-        WHERE cl.citation_id = c.id AND cl.hits IS NULL AND cl.query_title IS NOT NULL
-      )
-    )
+    WHERE ${PENDING_LOOKUP_SQL}
     ${scope.sql}
   `, scope.args);
   return Number(row?.total || 0);

@@ -4,11 +4,11 @@ import {
   buildTopicVisualizations, buildCitationCooccurrenceNetwork
 } from '../metrics.js';
 import {
-  ALLOW_PUBLIC_REFRESH, CACHE_TTL_MS, PUBLIC_MAX_RECORDS, PUBLIC_SCAN_LIMIT
+  ALLOW_PUBLIC_REFRESH, CACHE_TTL_MS, PUBLIC_MAX_RECORDS, PUBLIC_SCAN_LIMIT, WORKBENCH_CACHE_MAX_AGE_MS
 } from '../config.js';
 import {
   applyCitationCountsToDocuments, applyCommitteeMembersToDocuments,
-  applyStoredFileMetricsToDocuments, getDocumentCacheStats, getDocumentServingAnalytics, getDocumentServingSummary,
+  applyStoredFileMetricsToDocuments, getDocumentCacheStats, getDocumentServingAnalytics, getDocumentServingSummary, getJobActivity,
   getTopicsCacheVersion, loadServingSnapshot, saveServingSnapshot, getTopicByYearCounts, getTopicMatchCounts, hasTopics, isDocumentTermsReady, listCachedDocuments, loadDocumentMetadata, loadDocumentTopics, loadTopics, loadTopicHierarchy,
   queryCachedDocumentPage, queryCitationDocumentPage, queryConceptTermsByDoc, queryPeoplePage, queryPersonDetailPage,
   queryRelatedDocuments, queryVisualizationDocuments
@@ -407,21 +407,42 @@ export async function buildWorkbenchBootstrapPayload(params, loadSyncModule) {
   };
 }
 
-function startBackgroundSliceRefresh(cache, inflight, key, compute) {
-  if (inflight.has(key)) return;
+// Computes a slice once for all concurrent callers and caches it with the data
+// version known before the build started, so a job finishing mid-build leaves an
+// older version behind and the slice is rebuilt. A build that was dropped from
+// `inflight` because the caches were cleared meanwhile answers its own callers but
+// is not cached: it may predate the write that caused the clear.
+function buildSlice(cache, inflight, key, compute) {
+  if (inflight.has(key)) return inflight.get(key);
+  const dataVersion = knownDataVersion(cache);
   const promise = compute().then((payload) => {
-    cache.set(key, { timestamp: Date.now(), payload });
+    if (inflight.get(key) === promise) cache.set(key, { timestamp: Date.now(), payload, dataVersion });
     return payload;
-  }).catch(() => null).finally(() => inflight.delete(key));
+  }).finally(() => {
+    if (inflight.get(key) === promise) inflight.delete(key);
+  });
   inflight.set(key, promise);
+  return promise;
 }
+
+// Rebuilding a slice reads up to millions of rows, so one built from data that has
+// not changed since is kept until WORKBENCH_CACHE_MAX_AGE_MS. An unknown version
+// (never read, or a slice seeded from the persisted snapshot) never matches.
+function isSliceCurrent(entry, cache) {
+  return entry.dataVersion != null
+    && entry.dataVersion === knownDataVersion(cache)
+    && Date.now() - entry.timestamp < WORKBENCH_CACHE_MAX_AGE_MS;
+}
+
+const isWithinSliceTtl = (entry) => Date.now() - entry.timestamp < WORKBENCH_SLICE_TTL_MS;
 
 // The BERTopic worker (a separate Fly machine) swaps topic tables directly in
 // the database and bumps the `topics_generation` setting in the same
 // transaction. The web process cannot observe job completion reliably, so it
 // watches that setting (memoised, one DB read per TOPICS_GENERATION_MEMO_MS) and
 // drops the whole slice cache when it changes; otherwise slices expire
-// independently and could merge mismatched topic ids.
+// independently and could merge mismatched topic ids. The same check records the
+// job activity version (see getJobActivity) that decides whether slices are stale.
 export const TOPICS_GENERATION_MEMO_MS = 30_000;
 const topicsGenerationState = new WeakMap();
 
@@ -437,19 +458,31 @@ export function clearCacheAfterLocalTopicsWrite(cache) {
   resetTopicsGenerationMemo(cache);
 }
 
+// Slices built from the json_each fallback (before the document_terms projection is
+// ready) sample some panels, so readiness is part of the version: they are rebuilt
+// once it is. The topics generation is part of it for builds that straddle a change.
+function knownDataVersion(cache) {
+  const state = topicsGenerationState.get(cache);
+  if (state?.dataVersion == null) return null;
+  return `${state.value}|${state.dataVersion}|${isDocumentTermsReady() ? 'terms' : 'fallback'}`;
+}
+
 export async function syncTopicsGeneration(cache, {
-  read = () => getTopicsCacheVersion(), now = Date.now,
+  read = () => getTopicsCacheVersion(), readActivity = getJobActivity, now = Date.now,
 } = {}) {
   let state = topicsGenerationState.get(cache);
   if (!state) {
-    state = { value: undefined, checkedAt: -Infinity, pending: null };
+    state = { value: undefined, dataVersion: null, checkedAt: -Infinity, pending: null };
     topicsGenerationState.set(cache, state);
   }
   if (state.pending) return state.pending;
   if (now() - state.checkedAt < TOPICS_GENERATION_MEMO_MS) return undefined;
   state.pending = (async () => {
     try {
-      const value = (await read()) ?? null;
+      const [generation, activity] = await Promise.all([read(), readActivity().catch(() => null)]);
+      const value = generation ?? null;
+      // An unreadable version is unknown, which falls back to the plain TTL.
+      state.dataVersion = activity?.version ?? null;
       if (state.value !== undefined && value !== state.value) cache.clear();
       state.value = value;
     } catch {
@@ -522,19 +555,13 @@ async function cachedSlice(cache, inflight, key, refresh, compute) {
   await syncTopicsGeneration(cache);
   const cached = cache.get(key);
   if (!refresh) {
-    if (cached && Date.now() - cached.timestamp < WORKBENCH_SLICE_TTL_MS) return cached.payload;
+    if (cached && (isWithinSliceTtl(cached) || isSliceCurrent(cached, cache))) return cached.payload;
     if (cached) {
-      startBackgroundSliceRefresh(cache, inflight, key, compute);
+      buildSlice(cache, inflight, key, compute).catch(() => null);
       return cached.payload;
     }
   }
-  if (inflight.has(key)) return inflight.get(key);
-  const promise = compute().then((payload) => {
-    cache.set(key, { timestamp: Date.now(), payload });
-    return payload;
-  }).finally(() => inflight.delete(key));
-  inflight.set(key, promise);
-  return promise;
+  return buildSlice(cache, inflight, key, compute);
 }
 
 export async function buildWorkbenchAnalyticsPayload(params, filters, loadSyncModule) {
@@ -656,6 +683,8 @@ export async function buildWorkbenchVisualizationsPayload(params, filters, loadS
   });
 }
 
+// Rebuilds only the landing slices that are missing or out of date. `rebuilt` in
+// the result is how many were.
 export async function warmWorkbenchLandingCache({ metricsCache, metricsInflight, loadSyncModule, params }) {
   // Record the topics generation before computing so a swap that lands during
   // warmup is noticed by the first request.
@@ -689,23 +718,21 @@ export async function warmWorkbenchLandingCache({ metricsCache, metricsInflight,
   const vizKey = slices[3].key;
   await seedSliceFromSnapshot(metricsCache, vizKey);
 
+  let rebuilt = 0;
   const results = await Promise.all(slices.map(({ key, compute }) => {
-    // A fresh snapshot-seeded visualizations entry is served as-is; the normal
-    // stale-while-revalidate path rebuilds it once it ages out.
-    const existing = key === vizKey ? metricsCache.get(key) : null;
-    if (existing && Date.now() - existing.timestamp < WORKBENCH_SLICE_TTL_MS) {
-      return Promise.resolve(existing.payload);
+    const existing = metricsCache.get(key);
+    // A snapshot-seeded entry has no data version and is served until its TTL. A
+    // slice whose version has moved on is rebuilt now, whatever its age.
+    if (existing && (isSliceCurrent(existing, metricsCache)
+      || (existing.dataVersion == null && isWithinSliceTtl(existing)))) {
+      return existing.payload;
     }
-    if (metricsInflight.has(key)) return metricsInflight.get(key);
-    const promise = compute().then((payload) => {
-      metricsCache.set(key, { timestamp: Date.now(), payload });
-      return payload;
-    }).finally(() => metricsInflight.delete(key));
-    metricsInflight.set(key, promise);
-    return promise;
+    rebuilt += 1;
+    return buildSlice(metricsCache, metricsInflight, key, compute);
   }));
 
   return {
+    rebuilt,
     bootstrap: results[0],
     documentPage: results[1],
     analytics: results[2],

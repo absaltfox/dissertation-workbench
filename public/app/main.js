@@ -450,9 +450,12 @@ async function hideAdminIfUnavailable() {
 bindFirstScreenEvents();
 hideAdminIfUnavailable().then(applyRouteFromHash);
 loadData();
+// Notices jobs started elsewhere (nightly schedules, another admin). While a job
+// is running the Jobs page polls every 5 s by itself. Each poll queries the
+// database, so a tab in the background does not poll.
 setInterval(async () => {
-  if (state.user && document.querySelector('#admin-jobs.active')) {
+  if (!document.hidden && state.user && document.querySelector('#admin-jobs.active')) {
     const admin = await ensureAdminModule();
     admin.loadJobs();
   }
-}, 5000);
+}, 30_000);
